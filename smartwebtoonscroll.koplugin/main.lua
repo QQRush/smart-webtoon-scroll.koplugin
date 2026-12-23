@@ -603,14 +603,14 @@ function SmartScroll:paintDebugLine(bb, y, white, thickness, dashed)
     thickness = thickness or 2
     local color = white and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
     if dashed then
-        for x=0,sw-1,12 do bb:paintRect(x,y,math.min(7,sw-x),thickness,color) end
+        for x=0,sw-1,28 do bb:paintRect(x,y,math.min(18,sw-x),thickness,color) end
     else
         bb:paintRect(0,y,sw,thickness,color)
     end
 end
 
--- Tiny 3x5 bitmap font: legible on monochrome e-ink without depending on
--- KOReader font/widget internals. Text is painted in an opaque label strip.
+-- Enlarged 3x5 bitmap font (each source pixel is drawn as a 3x3 block).
+-- Text is painted in an opaque label strip for visibility on e-ink.
 function SmartScroll:paintDebugText(bb, x, y, str)
     local glyph={
         ["0"]={"111","101","101","101","111"},["1"]={"010","110","010","010","111"},
@@ -633,8 +633,10 @@ function SmartScroll:paintDebugText(bb, x, y, str)
         ["/"]={"001","001","010","100","100"},[" "]={"000","000","000","000","000"},
     }
     str=tostring(str or ""):upper()
-    local w=#str*4+4
-    local h=9
+    local scale=3
+    local advance=4*scale
+    local w=#str*advance+12
+    local h=5*scale+6
     x=math.max(0,math.min(Screen:getWidth()-w,x))
     y=math.max(0,math.min(Screen:getHeight()-h,y))
     bb:paintRect(x,y,w,h,Blitbuffer.COLOR_BLACK)
@@ -643,7 +645,7 @@ function SmartScroll:paintDebugText(bb, x, y, str)
         for ry=1,5 do
             for rx=1,3 do
                 if rows[ry]:sub(rx,rx)=="1" then
-                    bb:paintRect(x+2+(i-1)*4+rx-1,y+2+ry-1,1,1,Blitbuffer.COLOR_WHITE)
+                    bb:paintRect(x+6+(i-1)*advance+(rx-1)*scale,y+3+(ry-1)*scale,scale,scale,Blitbuffer.COLOR_WHITE)
                 end
             end
         end
@@ -658,32 +660,32 @@ function SmartScroll:paintDebugOverlay(bb, f)
     -- White dashed line = nominal next-screen boundary; black solid = actual
     -- viewport edge. Candidate bands have paired dashed edges; chosen snap is
     -- a thicker solid line. Labels identify each coordinate in strip pixels.
-    self:paintDebugLine(bb,0,true,2,false)
+    self:paintDebugLine(bb,0,true,4,false)
     self:paintDebugText(bb,3,3,"TOP "..math.floor(top))
     local nav=self.debug_state.navigation or {}
     local snap=self.debug_state.snap or {}
     if nav.nominal then
-        self:paintDebugLine(bb,sy(nav.nominal),true,2,true)
-        self:paintDebugText(bb,3,math.max(12,sy(nav.nominal)-9),"TARGET "..math.floor(nav.nominal))
+        self:paintDebugLine(bb,sy(nav.nominal),true,4,true)
+        self:paintDebugText(bb,3,math.max(24,sy(nav.nominal)-24),"TARGET "..math.floor(nav.nominal))
     end
     for i,g in ipairs(snap.candidates or {}) do
         local ys,ye=sy(g.start),sy(g.finish)
-        self:paintDebugLine(bb,ys,false,1,true)
-        self:paintDebugLine(bb,ye,false,1,true)
-        self:paintDebugText(bb,3,math.max(22,ye-9),"C"..i.." Y"..math.floor(g.finish).." H"..math.floor(g.gap_h))
+        self:paintDebugLine(bb,ys,false,3,true)
+        self:paintDebugLine(bb,ye,false,3,true)
+        self:paintDebugText(bb,3,math.max(42,ye-24),"C"..i.." Y"..math.floor(g.finish).." H"..math.floor(g.gap_h))
     end
     if snap.chosen then
         self:paintDebugLine(bb,sy(snap.chosen),false,3,false)
-        self:paintDebugText(bb,3,math.max(32,sy(snap.chosen)-10),"CHOSEN "..math.floor(snap.chosen))
+        self:paintDebugText(bb,3,math.max(60,sy(snap.chosen)-24),"CHOSEN "..math.floor(snap.chosen))
     end
     local fit=self.debug_state.fit or {}
     if fit.content_end then
         self:paintDebugLine(bb,sy(fit.content_end),true,3,false)
-        self:paintDebugText(bb,3,math.max(42,sy(fit.content_end)-10),"FIT END "..math.floor(fit.content_end))
+        self:paintDebugText(bb,3,math.max(78,sy(fit.content_end)-24),"FIT END "..math.floor(fit.content_end))
     end
-    self:paintDebugLine(bb,sh-2,false,2,false)
+    self:paintDebugLine(bb,sh-4,false,4,false)
     local mode=nav.mode or "READY"
-    self:paintDebugText(bb,3,sh-12,mode.." TO "..math.floor(nav.final_destination or nav.destination or 0))
+    self:paintDebugText(bb,3,sh-25,mode.." TO "..math.floor(nav.final_destination or nav.destination or 0))
 end
 
 function SmartScroll:paintViewport(bb)
