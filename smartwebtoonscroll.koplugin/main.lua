@@ -38,7 +38,10 @@ local SmartScroll = WidgetContainer:extend{
     min_gap_px = 22,          -- native/source px minimum (before analysis scale)
     adaptive_gap_ratio = 0.006,
     analysis_max_width = 360,
-    sample_width = 80,
+    -- A row is blank only if at most this share of its pixels differs from the
+    -- background. Thin balloon tips and hair must count as artwork.
+    max_outlier_ratio = 0.002,
+    top_padding_px = 8,        -- blank space kept above the first artwork
 
     -- Navigation.
     search_range = 0.24,      -- +/- 24% of screen around nominal next boundary
@@ -143,22 +146,20 @@ function SmartScroll:analyzePage(page)
     local ok,tile = pcall(function() return doc:renderPage(page,nil,zoom,0,1.0,1.0,true) end)
     if not ok or not tile or not tile.bb then return nil end
     local bb,aw,ah = tile.bb,tile.bb.w,tile.bb.h
-    local sx = math.max(1,math.floor(aw/self.sample_width))
-    local blank, white_rows, black_rows = {}, {}, {}
+    -- Check every column: skipping columns can miss a narrow tip entirely.
+    -- The scan of a row stops as soon as it is clearly artwork.
+    local max_outliers = math.floor(aw*self.max_outlier_ratio)
+    local white_min, black_max = self.white_threshold, self.black_threshold
+    local blank = {}
     for yy=0,ah-1 do
-        local total, whites, blacks = 0,0,0
-        for xx=0,aw-1,sx do
-            local okp,px = pcall(function() return bb:getPixel(xx,yy):getColor8().a end)
-            if okp and px then
-                total=total+1
-                if px >= self.white_threshold then whites=whites+1 end
-                if px <= self.black_threshold then blacks=blacks+1 end
-            end
+        local not_white, not_black = 0,0
+        for xx=0,aw-1 do
+            local px = bb:getPixel(xx,yy):getColor8().a
+            if px < white_min then not_white=not_white+1 end
+            if px > black_max then not_black=not_black+1 end
+            if not_white > max_outliers and not_black > max_outliers then break end
         end
-        local wr = total>0 and whites/total or 0
-        local br = total>0 and blacks/total or 0
-        blank[yy+1] = wr >= self.white_ratio or br >= self.black_ratio
-        white_rows[yy+1], black_rows[yy+1] = wr, br
+        blank[yy+1] = not_white <= max_outliers or not_black <= max_outliers
     end
     local native_gap = math.max(self.min_gap_px, math.floor(native.h*self.adaptive_gap_ratio+0.5))
     local min_gap = math.max(2, math.floor(native_gap*zoom+0.5))
@@ -176,7 +177,7 @@ function SmartScroll:analyzePage(page)
             end
         else yy=yy+1 end
     end
-    local out = {native=native, gaps=gaps, zoom=zoom, white_rows=white_rows, black_rows=black_rows}
+    local out = {native=native, gaps=gaps, zoom=zoom, blank=blank}
     self.page_cache[page] = out
     return out
 end
@@ -204,46 +205,41 @@ function SmartScroll:globalSeparatorsInRange(a,b)
     return out
 end
 
--- If a destination lands inside a white/black separator, advance only through
--- that contiguous blank area until real artwork starts. This reuses the cached
--- low-resolution row analysis; it does not render or analyze the page again.
--- It also works across physical CBZ image boundaries.
+-- Is the strip row at global display position y blank?
+function SmartScroll:isBlankAt(y)
+    for _,pl in ipairs(self.layout.pages) do
+        if y >= pl.y0 and y < pl.y1 then
+            local an=self:analyzePage(pl.page)
+            if not an then return false end
+            local row=math.floor((y-pl.y0)/pl.scale*an.zoom)+1
+            return an.blank[math.max(1,math.min(#an.blank,row))] == true, pl, an
+        end
+    end
+    return false
+end
+
+-- Move up into the blank space above y, at most top_padding_px, so the first
+-- artwork never touches (or crosses) the top edge of the screen.
+function SmartScroll:padTop(y)
+    local limit=math.max(0,y-Screen:scaleBySize(self.top_padding_px))
+    while y-1 >= limit and self:isBlankAt(y-1) do y=y-1 end
+    return y
+end
+
+-- If a destination lands inside a separator, advance through that contiguous
+-- blank area (also across images) until artwork starts, then keep the padding.
 function SmartScroll:skipBlankAt(pos)
     if not self.layout then self:buildLayout() end
     local y=math.max(0,pos)
-    local total=self.layout.total_h
-    local started=false
-
-    while y < total do
-        local pl=nil
-        for _,p in ipairs(self.layout.pages) do
-            if y >= p.y0 and y < p.y1 then pl=p; break end
-        end
-        if not pl then break end
-
-        local an=self:analyzePage(pl.page)
-        if not an or not an.zoom or not an.white_rows then break end
-        local native_y=(y-pl.y0)/pl.scale
-        local row=math.floor(native_y*an.zoom)+1
-        row=math.max(1,math.min(#an.white_rows,row))
-        local wr=an.white_rows[row] or 0
-        local br=an.black_rows[row] or 0
-        local blank=(wr >= 0.94 or br >= 0.94)
-
-        -- Never search for a separator here: only consume one when the exact
-        -- destination is already inside it.
+    while y < self.layout.total_h do
+        local blank,pl,an=self:isBlankAt(y)
         if not blank then break end
-        started=true
-
-        local display_step=math.max(1,math.floor((1/an.zoom)*pl.scale+0.5))
-        y=math.min(pl.y1,y+display_step)
-        -- y == pl.y1 naturally enters the following physical image next loop.
+        local step=math.max(1,math.floor((1/an.zoom)*pl.scale+0.5))
+        y=math.min(pl.y1,y+step)
     end
-
-    if started and y > pos then
-        y=math.max(pos,y-Screen:scaleBySize(3))
-    end
-    return y
+    -- Rows are coarser than screen pixels: back up past any overshoot first.
+    while y-1 >= pos and not self:isBlankAt(y-1) and y > pos do y=y-1 end
+    return self:padTop(y)
 end
 
 function SmartScroll:findBestSnap(target, direction)
@@ -341,10 +337,8 @@ function SmartScroll:updateFitToHeight()
             if not safe_page_end then
                 local nextpl=self.layout.pages[i+1]
                 local an=nextpl and self:analyzePage(nextpl.page) or nil
-                if an and an.white_rows and #an.white_rows > 0 then
-                    local wr=an.white_rows[1] or 0
-                    local br=(an.black_rows and an.black_rows[1]) or 0
-                    safe_page_end=(wr >= 0.94 or br >= 0.94)
+                if an and an.blank then
+                    safe_page_end=(an.blank[1] == true)
                 end
             end
             if safe_page_end then
@@ -474,7 +468,7 @@ function SmartScroll:prevScreen()
     local sh=Screen:getHeight()
     local target=self.current_y-sh
     local snap=self:findBestSnap(target,-1)
-    local ny=snap and snap.pos or (self.current_y-sh*(1-self.overlap_ratio))
+    local ny=snap and self:padTop(snap.pos) or (self.current_y-sh*(1-self.overlap_ratio))
     self:setY(ny); return true
 end
 
