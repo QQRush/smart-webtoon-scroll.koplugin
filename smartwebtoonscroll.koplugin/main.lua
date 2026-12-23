@@ -55,6 +55,8 @@ local SmartScroll = WidgetContainer:extend{
     current_y = nil,
     overlay = nil,
     navigating = false,
+    debug_overlay = false,
+    debug_state = {},
 
     -- Webtoon Helper-style fit-to-height, deliberately limited:
     -- if the next separator is only a little below the screen, shrink the
@@ -75,6 +77,7 @@ function SmartScroll:readSettings()
     self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/smart_webtoon_scroll.lua")
     local function n(k,d) return tonumber(self.settings:readSetting(k)) or d end
     self.is_enabled = self.settings:readSetting("is_enabled") ~= false
+    self.debug_overlay = self.settings:readSetting("debug_overlay") == true
     self.white_threshold = n("white_threshold",245)
     self.white_ratio = n("white_ratio",0.985)
     self.black_threshold = n("black_threshold",14)
@@ -94,7 +97,7 @@ function SmartScroll:saveSettings()
     for _,k in ipairs{
         "is_enabled","white_threshold","white_ratio","black_threshold","black_ratio",
         "min_gap_px","adaptive_gap_ratio","search_range","overlap_ratio","fit_to_height","fit_min_scale","preload_pages",
-        "sidebar_enabled","sidebar_ratio"
+        "sidebar_enabled","sidebar_ratio","debug_overlay"
     } do self.settings:saveSetting(k,self[k]) end
     self.settings:flush()
 end
@@ -262,12 +265,15 @@ function SmartScroll:findBestSnap(target, direction)
     if maxpos <= minpos then return nil end
     local gaps = self:globalSeparatorsInRange(minpos,maxpos)
     local best,bestscore
+    local candidates={}
     for _,g in ipairs(gaps) do
         local dist = math.abs(g.pos-target) / math.max(1,radius)
         local bonus = math.min(0.30, g.gap_h / math.max(1,sh) * 2.0)
         local score = dist - bonus
+        candidates[#candidates+1]={pos=g.pos,start=g.start,finish=g.finish,gap_h=g.gap_h,page=g.page,score=score}
         if not bestscore or score < bestscore then best,bestscore=g,score end
     end
+    self.debug_state.snap={target=target,minpos=minpos,maxpos=maxpos,candidates=candidates,chosen=best and best.pos or nil,chosen_page=best and best.page or nil,direction=direction}
     return best
 end
 
@@ -355,6 +361,7 @@ function SmartScroll:updateFitToHeight()
         end
     end
 
+    self.debug_state.fit={normal_bottom=normal_bottom,furthest=furthest,scan_end=scan_end,candidates=gaps,content_end=content_end,content_resume=content_resume,content_end_is_page=content_end_is_page}
     if not content_end then return end
     local span=content_end-self.current_y
     local scale=math.min(1.0, sh/math.max(1,span))
@@ -410,6 +417,7 @@ function SmartScroll:nextScreen()
     end
 
     local ny
+    self.debug_state.navigation={from=self.current_y,nominal=self.current_y+sh,mode=nil}
     if self.fit_end and self.fit_end > self.current_y then
         -- Preserve the fit that rendered the current screen. Resume after the
         -- separator that ended it, then suppress exactly one destination fit
@@ -430,17 +438,24 @@ function SmartScroll:nextScreen()
         end
         self.suppress_next_fit_update=true
         self.suppress_fit_gap=best
+        self.debug_state.navigation.mode="fit-resume"
+        self.debug_state.navigation.destination=ny
     else
         local target=self.current_y+sh
         local snap=self:findBestSnap(target,1)
         if snap then
             ny=snap.pos
+            self.debug_state.navigation.mode="separator-snap"
+            self.debug_state.navigation.destination=ny
         else
             ny=self.current_y + sh*(1-self.overlap_ratio)
+            self.debug_state.navigation.mode="overlap-fallback"
+            self.debug_state.navigation.destination=ny
         end
         ny=self:skipBlankAt(ny)
     end
 
+    self.debug_state.navigation.final_destination=ny
     self:setY(ny)
     return true
 end
@@ -581,6 +596,96 @@ function SmartScroll:viewportBackgroundColor(top, bottom, f)
     return Blitbuffer.COLOR_WHITE
 end
 
+function SmartScroll:paintDebugLine(bb, y, white, thickness, dashed)
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    y = math.floor(y + 0.5)
+    if y < 0 or y >= sh then return end
+    thickness = thickness or 2
+    local color = white and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
+    if dashed then
+        for x=0,sw-1,12 do bb:paintRect(x,y,math.min(7,sw-x),thickness,color) end
+    else
+        bb:paintRect(0,y,sw,thickness,color)
+    end
+end
+
+-- Tiny 3x5 bitmap font: legible on monochrome e-ink without depending on
+-- KOReader font/widget internals. Text is painted in an opaque label strip.
+function SmartScroll:paintDebugText(bb, x, y, str)
+    local glyph={
+        ["0"]={"111","101","101","101","111"},["1"]={"010","110","010","010","111"},
+        ["2"]={"111","001","111","100","111"},["3"]={"111","001","111","001","111"},
+        ["4"]={"101","101","111","001","001"},["5"]={"111","100","111","001","111"},
+        ["6"]={"111","100","111","101","111"},["7"]={"111","001","001","001","001"},
+        ["8"]={"111","101","111","101","111"},["9"]={"111","101","111","001","111"},
+        ["A"]={"010","101","111","101","101"},["B"]={"110","101","110","101","110"},
+        ["C"]={"011","100","100","100","011"},["D"]={"110","101","101","101","110"},
+        ["E"]={"111","100","110","100","111"},["F"]={"111","100","110","100","100"},
+        ["G"]={"011","100","101","101","011"},["H"]={"101","101","111","101","101"},
+        ["I"]={"111","010","010","010","111"},["L"]={"100","100","100","100","111"},
+        ["M"]={"101","111","111","101","101"},["N"]={"101","111","111","111","101"},
+        ["O"]={"111","101","101","101","111"},["P"]={"110","101","110","100","100"},
+        ["R"]={"110","101","110","101","101"},["S"]={"011","100","111","001","110"},
+        ["T"]={"111","010","010","010","010"},["U"]={"101","101","101","101","111"},
+        ["V"]={"101","101","101","101","010"},["X"]={"101","101","010","101","101"},
+        ["Y"]={"101","101","010","010","010"},["-"]={"000","000","111","000","000"},
+        [":"]={"000","010","000","010","000"},["."]={"000","000","000","000","010"},
+        ["/"]={"001","001","010","100","100"},[" "]={"000","000","000","000","000"},
+    }
+    str=tostring(str or ""):upper()
+    local w=#str*4+4
+    local h=9
+    x=math.max(0,math.min(Screen:getWidth()-w,x))
+    y=math.max(0,math.min(Screen:getHeight()-h,y))
+    bb:paintRect(x,y,w,h,Blitbuffer.COLOR_BLACK)
+    for i=1,#str do
+        local rows=glyph[str:sub(i,i)] or glyph[" "]
+        for ry=1,5 do
+            for rx=1,3 do
+                if rows[ry]:sub(rx,rx)=="1" then
+                    bb:paintRect(x+2+(i-1)*4+rx-1,y+2+ry-1,1,1,Blitbuffer.COLOR_WHITE)
+                end
+            end
+        end
+    end
+end
+
+function SmartScroll:paintDebugOverlay(bb, f)
+    if not self.debug_overlay then return end
+    local sh=Screen:getHeight()
+    local top=self.current_y or 0
+    local function sy(global_y) return (global_y-top)*f end
+    -- White dashed line = nominal next-screen boundary; black solid = actual
+    -- viewport edge. Candidate bands have paired dashed edges; chosen snap is
+    -- a thicker solid line. Labels identify each coordinate in strip pixels.
+    self:paintDebugLine(bb,0,true,2,false)
+    self:paintDebugText(bb,3,3,"TOP "..math.floor(top))
+    local nav=self.debug_state.navigation or {}
+    local snap=self.debug_state.snap or {}
+    if nav.nominal then
+        self:paintDebugLine(bb,sy(nav.nominal),true,2,true)
+        self:paintDebugText(bb,3,math.max(12,sy(nav.nominal)-9),"TARGET "..math.floor(nav.nominal))
+    end
+    for i,g in ipairs(snap.candidates or {}) do
+        local ys,ye=sy(g.start),sy(g.finish)
+        self:paintDebugLine(bb,ys,false,1,true)
+        self:paintDebugLine(bb,ye,false,1,true)
+        self:paintDebugText(bb,3,math.max(22,ye-9),"C"..i.." Y"..math.floor(g.finish).." H"..math.floor(g.gap_h))
+    end
+    if snap.chosen then
+        self:paintDebugLine(bb,sy(snap.chosen),false,3,false)
+        self:paintDebugText(bb,3,math.max(32,sy(snap.chosen)-10),"CHOSEN "..math.floor(snap.chosen))
+    end
+    local fit=self.debug_state.fit or {}
+    if fit.content_end then
+        self:paintDebugLine(bb,sy(fit.content_end),true,3,false)
+        self:paintDebugText(bb,3,math.max(42,sy(fit.content_end)-10),"FIT END "..math.floor(fit.content_end))
+    end
+    self:paintDebugLine(bb,sh-2,false,2,false)
+    local mode=nav.mode or "READY"
+    self:paintDebugText(bb,3,sh-12,mode.." TO "..math.floor(nav.final_destination or nav.destination or 0))
+end
+
 function SmartScroll:paintViewport(bb)
     if not self.layout then self:buildLayout() end
     local full_sw,sh=Screen:getWidth(),Screen:getHeight()
@@ -625,6 +730,7 @@ function SmartScroll:paintViewport(bb)
         end
         if dy>=sh then break end
     end
+    self:paintDebugOverlay(bb,f)
 end
 
 function SmartScroll:resetAtPage(page)
@@ -762,6 +868,7 @@ function SmartScroll:addToMainMenu(menu_items)
         {text=_("Enable continuous strip"),checked_func=function() return self.is_enabled end,callback=function() self:onSmartWebtoonToggle() end},
         {text=_("Fit slightly oversized content to height"),checked_func=function() return self.fit_to_height end,callback=function() self.fit_to_height=not self.fit_to_height; self:saveSettings(); self:updateFitToHeight(); UIManager:setDirty(self.ui.view.dialog,"full") end},
         {text=_("Sidebar"),checked_func=function() return self.sidebar_enabled end,callback=function() self.sidebar_enabled=not self.sidebar_enabled; self:saveSettings(); self:resetAtPage(self.ui.paging.current_page or 1) end},
+        {text=_("Visual debug overlay"),checked_func=function() return self.debug_overlay end,callback=function() self.debug_overlay=not self.debug_overlay; self:saveSettings(); UIManager:setDirty(self.ui.view.dialog,"full") end},
         {text=_("Next smart screen"),callback=function() self:nextScreen() end},
         {text=_("Previous smart screen"),callback=function() self:prevScreen() end},
         {text=_("Scroll settings"),callback=function(m) self:showSettingsDialog(m) end},
