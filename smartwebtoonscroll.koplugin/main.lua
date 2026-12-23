@@ -633,7 +633,7 @@ function SmartScroll:paintDebugText(bb, x, y, str)
         ["/"]={"001","001","010","100","100"},[" "]={"000","000","000","000","000"},
     }
     str=tostring(str or ""):upper()
-    local scale=3
+    local scale=5
     local advance=4*scale
     local w=#str*advance+12
     local h=5*scale+6
@@ -654,38 +654,42 @@ end
 
 function SmartScroll:paintDebugOverlay(bb, f)
     if not self.debug_overlay then return end
-    local sh=Screen:getHeight()
+    local sw,sh=Screen:getWidth(),Screen:getHeight()
     local top=self.current_y or 0
     local function sy(global_y) return (global_y-top)*f end
-    -- White dashed line = nominal next-screen boundary; black solid = actual
-    -- viewport edge. Candidate bands have paired dashed edges; chosen snap is
-    -- a thicker solid line. Labels identify each coordinate in strip pixels.
-    self:paintDebugLine(bb,0,true,4,false)
-    self:paintDebugText(bb,3,3,"TOP "..math.floor(top))
     local nav=self.debug_state.navigation or {}
     local snap=self.debug_state.snap or {}
+    local fit=self.debug_state.fit or {}
+
+    -- Large, opaque diagnostic header: readable without relying on tiny labels.
+    bb:paintRect(0,0,sw,116,Blitbuffer.COLOR_BLACK)
+    self:paintDebugText(bb,6,5,"TOP "..math.floor(top))
+    self:paintDebugText(bb,6,43,"TARGET "..math.floor(nav.nominal or 0))
+    local status="CANDIDATES "..tostring(#(snap.candidates or {}))
+    if snap.chosen then status=status.." CHOSEN "..math.floor(snap.chosen) end
+    self:paintDebugText(bb,6,81,status)
+
+    -- Thick, high-contrast markers on the comic itself.
     if nav.nominal then
-        self:paintDebugLine(bb,sy(nav.nominal),true,4,true)
-        self:paintDebugText(bb,3,math.max(24,sy(nav.nominal)-24),"TARGET "..math.floor(nav.nominal))
+        self:paintDebugLine(bb,sy(nav.nominal),true,8,true)
     end
-    for i,g in ipairs(snap.candidates or {}) do
-        local ys,ye=sy(g.start),sy(g.finish)
-        self:paintDebugLine(bb,ys,false,3,true)
-        self:paintDebugLine(bb,ye,false,3,true)
-        self:paintDebugText(bb,3,math.max(42,ye-24),"C"..i.." Y"..math.floor(g.finish).." H"..math.floor(g.gap_h))
+    for _,g in ipairs(snap.candidates or {}) do
+        self:paintDebugLine(bb,sy(g.start),false,7,true)
+        self:paintDebugLine(bb,sy(g.finish),true,7,true)
+        self:paintDebugText(bb,6,math.max(120,sy(g.finish)-34),
+            "GAP Y"..math.floor(g.finish).." H"..math.floor(g.gap_h))
     end
     if snap.chosen then
-        self:paintDebugLine(bb,sy(snap.chosen),false,3,false)
-        self:paintDebugText(bb,3,math.max(60,sy(snap.chosen)-24),"CHOSEN "..math.floor(snap.chosen))
+        self:paintDebugLine(bb,sy(snap.chosen),false,10,false)
+        self:paintDebugText(bb,6,math.max(155,sy(snap.chosen)-34),
+            "CHOSEN "..math.floor(snap.chosen))
     end
-    local fit=self.debug_state.fit or {}
     if fit.content_end then
-        self:paintDebugLine(bb,sy(fit.content_end),true,3,false)
-        self:paintDebugText(bb,3,math.max(78,sy(fit.content_end)-24),"FIT END "..math.floor(fit.content_end))
+        self:paintDebugLine(bb,sy(fit.content_end),true,10,false)
+        self:paintDebugText(bb,6,math.max(190,sy(fit.content_end)-34),
+            "FIT END "..math.floor(fit.content_end))
     end
-    self:paintDebugLine(bb,sh-4,false,4,false)
-    local mode=nav.mode or "READY"
-    self:paintDebugText(bb,3,sh-25,mode.." TO "..math.floor(nav.final_destination or nav.destination or 0))
+    self:paintDebugLine(bb,sh-8,false,8,false)
 end
 
 function SmartScroll:paintViewport(bb)
