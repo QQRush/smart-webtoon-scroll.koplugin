@@ -1,4 +1,4 @@
--- Smart Webtoon Scroll 0.2.7.23 - Previous Chapter Last Smart Screen + Direct EOF + Symmetric Sidebar
+-- Smart Webtoon Scroll 0.3 - Previous Chapter Last Smart Screen + Direct EOF + Symmetric Sidebar
 -- Based on the integration/rendering ideas of Webtoon Helper 2.2.4.
 -- Instead of detecting panels, every CBZ/CBR page is treated as part of one
 -- continuous vertical strip. A page turn moves roughly one screen, then looks
