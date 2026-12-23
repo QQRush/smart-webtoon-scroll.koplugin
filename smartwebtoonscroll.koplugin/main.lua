@@ -611,7 +611,7 @@ end
 
 -- Enlarged 3x5 bitmap font (each source pixel is drawn as a 3x3 block).
 -- Text is painted in an opaque label strip for visibility on e-ink.
-function SmartScroll:paintDebugText(bb, x, y, str)
+function SmartScroll:paintDebugText(bb, x, y, str, transparent_bg)
     local glyph={
         ["0"]={"111","101","101","101","111"},["1"]={"010","110","010","010","111"},
         ["2"]={"111","001","111","100","111"},["3"]={"111","001","111","001","111"},
@@ -639,7 +639,7 @@ function SmartScroll:paintDebugText(bb, x, y, str)
     local h=5*scale+6
     x=math.max(0,math.min(Screen:getWidth()-w,x))
     y=math.max(0,math.min(Screen:getHeight()-h,y))
-    bb:paintRect(x,y,w,h,Blitbuffer.COLOR_BLACK)
+    if not transparent_bg then bb:paintRect(x,y,w,h,Blitbuffer.COLOR_BLACK) end
     for i=1,#str do
         local rows=glyph[str:sub(i,i)] or glyph[" "]
         for ry=1,5 do
@@ -661,13 +661,20 @@ function SmartScroll:paintDebugOverlay(bb, f)
     local snap=self.debug_state.snap or {}
     local fit=self.debug_state.fit or {}
 
-    -- Large, opaque diagnostic header: readable without relying on tiny labels.
-    bb:paintRect(0,0,sw,116,Blitbuffer.COLOR_BLACK)
-    self:paintDebugText(bb,6,5,"TOP "..math.floor(top))
-    self:paintDebugText(bb,6,43,"TARGET "..math.floor(nav.nominal or 0))
+    -- 50% halftone header: alternating 2x2 blocks preserve the artwork below.
+    for y=0,115,4 do
+        for x=0,sw-1,4 do
+            bb:paintRect(x,y,2,2,Blitbuffer.COLOR_BLACK)
+            if x+2<sw and y+2<116 then
+                bb:paintRect(x+2,y+2,2,2,Blitbuffer.COLOR_BLACK)
+            end
+        end
+    end
+    self:paintDebugText(bb,6,5,"TOP "..math.floor(top),true)
+    self:paintDebugText(bb,6,43,"TARGET "..math.floor(nav.nominal or 0),true)
     local status="CANDIDATES "..tostring(#(snap.candidates or {}))
     if snap.chosen then status=status.." CHOSEN "..math.floor(snap.chosen) end
-    self:paintDebugText(bb,6,81,status)
+    self:paintDebugText(bb,6,81,status,true)
 
     -- Thick, high-contrast markers on the comic itself.
     if nav.nominal then
