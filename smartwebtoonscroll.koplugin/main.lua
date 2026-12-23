@@ -657,11 +657,34 @@ function SmartScroll:paintDebugOverlay(bb, f)
     local sw,sh=Screen:getWidth(),Screen:getHeight()
     local top=self.current_y or 0
     local function sy(global_y) return (global_y-top)*f end
-    local nav=self.debug_state.navigation or {}
-    local snap=self.debug_state.snap or {}
-    local fit=self.debug_state.fit or {}
 
-    -- 50% halftone header: alternating 2x2 blocks preserve the artwork below.
+    -- Calculate the NEXT forward movement without changing current_y.
+    -- This is a preview of the decision that would be made by nextScreen().
+    local preview={from=top, target=top+sh}
+    local snap=nil
+    if self.fit_end and self.fit_end > top then
+        local resume=self.fit_resume_y or self.fit_end
+        preview.mode="FIT-RESUME"
+        preview.chosen_start=self.fit_end
+        preview.destination=self:skipBlankAt(resume)
+    else
+        snap=self:findBestSnap(preview.target,1)
+        if snap then
+            preview.mode="SEPARATOR-SNAP"
+            preview.chosen_start=snap.start
+            preview.chosen_finish=snap.finish
+            preview.destination=snap.pos
+        else
+            preview.mode="OVERLAP-FALLBACK"
+            preview.destination=top+sh*(1-self.overlap_ratio)
+        end
+        preview.destination=self:skipBlankAt(preview.destination)
+    end
+    preview.final_destination=preview.destination
+    self.debug_state.preview=preview
+
+    local snap_state=self.debug_state.snap or {}
+    -- 50% halftone diagnostic header: the page remains visible underneath.
     for y=0,115,4 do
         for x=0,sw-1,4 do
             bb:paintRect(x,y,2,2,Blitbuffer.COLOR_BLACK)
@@ -670,33 +693,40 @@ function SmartScroll:paintDebugOverlay(bb, f)
             end
         end
     end
-    self:paintDebugText(bb,6,5,"TOP "..math.floor(top),true)
-    self:paintDebugText(bb,6,43,"TARGET "..math.floor(nav.nominal or 0),true)
-    local status="CANDIDATES "..tostring(#(snap.candidates or {}))
-    if snap.chosen then status=status.." CHOSEN "..math.floor(snap.chosen) end
-    self:paintDebugText(bb,6,81,status,true)
+    self:paintDebugText(bb,6,5,"PREVIEW "..preview.mode,true)
+    self:paintDebugText(bb,6,43,"TARGET "..math.floor(preview.target),true)
+    self:paintDebugText(bb,6,81,"LAND "..math.floor(preview.final_destination),true)
 
-    -- Thick, high-contrast markers on the comic itself.
-    if nav.nominal then
-        self:paintDebugLine(bb,sy(nav.nominal),true,8,true)
+    -- Candidate bands are drawn at their actual start/end coordinates on the
+    -- CURRENT page. The selected candidate gets a thicker double marker.
+    for i,g in ipairs(snap_state.candidates or {}) do
+        self:paintDebugLine(bb,sy(g.start),false,5,true)
+        self:paintDebugLine(bb,sy(g.finish),true,5,true)
+        self:paintDebugText(bb,6,math.max(120,sy(g.start)-34),
+            "C"..i.." "..math.floor(g.start).."-"..math.floor(g.finish))
     end
-    for _,g in ipairs(snap.candidates or {}) do
-        self:paintDebugLine(bb,sy(g.start),false,7,true)
-        self:paintDebugLine(bb,sy(g.finish),true,7,true)
-        self:paintDebugText(bb,6,math.max(120,sy(g.finish)-34),
-            "GAP Y"..math.floor(g.finish).." H"..math.floor(g.gap_h))
+
+    if preview.chosen_start then
+        self:paintDebugLine(bb,sy(preview.chosen_start),false,10,false)
+        if preview.chosen_finish then
+            self:paintDebugLine(bb,sy(preview.chosen_finish),true,10,false)
+        end
     end
-    if snap.chosen then
-        self:paintDebugLine(bb,sy(snap.chosen),false,10,false)
-        self:paintDebugText(bb,6,math.max(155,sy(snap.chosen)-34),
-            "CHOSEN "..math.floor(snap.chosen))
+
+    -- TARGET = normal screen boundary; LAND = exact next-screen top.
+    self:paintDebugLine(bb,sy(preview.target),true,7,true)
+    self:paintDebugText(bb,6,math.max(120,sy(preview.target)-34),
+        "TARGET "..math.floor(preview.target))
+    self:paintDebugLine(bb,sy(preview.final_destination),false,12,false)
+    self:paintDebugText(bb,6,math.max(155,sy(preview.final_destination)-34),
+        "LAND "..math.floor(preview.final_destination))
+
+    -- For Fit-to-Height, show the currently selected fit endpoint too.
+    if self.fit_end and self.fit_end > top then
+        self:paintDebugLine(bb,sy(self.fit_end),true,10,false)
+        self:paintDebugText(bb,6,math.max(190,sy(self.fit_end)-34),
+            "FIT END "..math.floor(self.fit_end))
     end
-    if fit.content_end then
-        self:paintDebugLine(bb,sy(fit.content_end),true,10,false)
-        self:paintDebugText(bb,6,math.max(190,sy(fit.content_end)-34),
-            "FIT END "..math.floor(fit.content_end))
-    end
-    self:paintDebugLine(bb,sh-8,false,8,false)
 end
 
 function SmartScroll:paintViewport(bb)
