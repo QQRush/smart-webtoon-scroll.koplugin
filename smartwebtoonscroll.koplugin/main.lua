@@ -1,4 +1,4 @@
--- Smart Webtoon Scroll 0.3.1 - Top-cut fix, exact Previous, Visual debug
+-- Smart Webtoon Scroll 0.3.2 - Single panel side crop
 -- Based on the integration/rendering ideas of Webtoon Helper 2.2.4.
 -- Instead of detecting panels, every CBZ/CBR page is treated as part of one
 -- continuous vertical strip. A page turn moves roughly one screen, then looks
@@ -46,7 +46,7 @@ local SmartScroll = WidgetContainer:extend{
     top_padding_px = 3,        -- blank space kept above the first artwork
 
     -- Navigation.
-    search_range = 0.24,      -- +/- 24% of screen around nominal next boundary
+    search_range = 0.40,      -- +/- 40% of screen around nominal next boundary
     overlap_ratio = 0.035,    -- fallback overlap when a panel must be split
     min_advance_ratio = 0.58, -- never snap absurdly close to current top
     max_advance_ratio = 1.30,
@@ -63,6 +63,9 @@ local SmartScroll = WidgetContainer:extend{
     history = {},              -- screens left with Next, restored by Previous
     arrival = "start",         -- how the current screen was reached (debug)
     debug_overlay = false,
+    crop_sides = true,         -- enlarge a lone panel by removing empty sides
+    crop_max_zoom = 0.18,
+    crop_min_zoom = 0.03,      -- below this the change is not worth it
 
     -- Webtoon Helper-style fit-to-height, deliberately limited:
     -- if the next separator is only a little below the screen, shrink the
@@ -89,13 +92,14 @@ function SmartScroll:readSettings()
     self.black_ratio = n("black_ratio",0.990)
     self.min_gap_px = n("min_gap_px",22)
     self.adaptive_gap_ratio = n("adaptive_gap_ratio",0.006)
-    self.search_range = n("search_range",0.24)
+    self.search_range = n("search_range",0.40)
     self.overlap_ratio = n("overlap_ratio",0.035)
     self.fit_to_height = self.settings:readSetting("fit_to_height") ~= false
     self.fit_min_scale = n("fit_min_scale",0.88)
     self.preload_pages = math.max(0, math.min(10, math.floor(n("preload_pages",2))))
     self.sidebar_enabled = self.settings:readSetting("sidebar_enabled") == true
     self.top_padding_px = math.max(0, math.min(40, n("top_padding_px",3)))
+    self.crop_sides = self.settings:readSetting("crop_sides") ~= false
     self.debug_overlay = self.settings:readSetting("debug_overlay") == true
     self.sidebar_ratio = math.max(0.01, math.min(0.20, n("sidebar_ratio",0.10)))
 end
@@ -104,7 +108,7 @@ function SmartScroll:saveSettings()
     for _,k in ipairs{
         "is_enabled","white_threshold","white_ratio","black_threshold","black_ratio",
         "min_gap_px","adaptive_gap_ratio","search_range","overlap_ratio","fit_to_height","fit_min_scale","preload_pages",
-        "sidebar_enabled","sidebar_ratio","debug_overlay","top_padding_px"
+        "sidebar_enabled","sidebar_ratio","debug_overlay","top_padding_px","crop_sides"
     } do self.settings:saveSetting(k,self[k]) end
     self.settings:flush()
 end
@@ -157,7 +161,7 @@ function SmartScroll:analyzePage(page)
     -- The scan of a row stops as soon as it is clearly artwork.
     local max_outliers = math.floor(aw*self.max_outlier_ratio)
     local white_min, black_max = self.white_threshold, self.black_threshold
-    local blank = {}
+    local blank, rows = {}, {}
     for yy=0,ah-1 do
         local not_white, not_black = 0,0
         for xx=0,aw-1 do
@@ -166,7 +170,22 @@ function SmartScroll:analyzePage(page)
             if px > black_max then not_black=not_black+1 end
             if not_white > max_outliers and not_black > max_outliers then break end
         end
-        blank[yy+1] = not_white <= max_outliers or not_black <= max_outliers
+        local white = not_white <= max_outliers
+        blank[yy+1] = white or not_black <= max_outliers
+        local r = {white=white}
+        if not blank[yy+1] then
+            -- first/last column that differs from a white or a black background
+            local function edge(from,to,step,differs)
+                for xx=from,to,step do
+                    if differs(bb:getPixel(xx,yy):getColor8().a) then return xx end
+                end
+            end
+            local function nw(px) return px < white_min end
+            local function nb(px) return px > black_max end
+            r.wl, r.wr = edge(0,aw-1,1,nw), edge(aw-1,0,-1,nw)
+            r.bl, r.br = edge(0,aw-1,1,nb), edge(aw-1,0,-1,nb)
+        end
+        rows[yy+1] = r
     end
     local native_gap = math.max(self.min_gap_px, math.floor(native.h*self.adaptive_gap_ratio+0.5))
     local min_gap = math.max(2, math.floor(native_gap*zoom+0.5))
@@ -184,7 +203,7 @@ function SmartScroll:analyzePage(page)
             end
         else yy=yy+1 end
     end
-    local out = {native=native, gaps=gaps, zoom=zoom, blank=blank}
+    local out = {native=native, gaps=gaps, zoom=zoom, blank=blank, rows=rows}
     self.page_cache[page] = out
     return out
 end
@@ -610,6 +629,62 @@ function SmartScroll:viewportBackgroundColor(top, bottom, f)
     return Blitbuffer.COLOR_WHITE
 end
 
+-- Is the screen showing exactly one whole panel with empty space at its sides?
+-- Returns {zoom, x0, x1, bottom, black} or nil plus the reason.
+function SmartScroll:findCrop()
+    if not self.crop_sides then return nil, "off" end
+    if self.fit_end then return nil, "Fit in use" end
+    local sh,sw=Screen:getHeight(),self.layout.screen_w
+    local top=self.current_y
+    local bottom=top+sh
+    if top > 0 and not self:isBlankAt(top) and self:isBlankAt(top-1) == false then
+        return nil, "panel starts above screen"
+    end
+
+    local blocks, block, black = {}, nil, nil
+    local min_gap=self.min_gap_px
+    for _,pl in ipairs(self.layout.pages) do
+        if pl.y1 > top and pl.y0 <= bottom then
+            local an=self:analyzePage(pl.page)
+            if not an then return nil, "no analysis" end
+            local k=pl.scale/an.zoom
+            local first=math.floor(math.max(0,top-pl.y0)/k)+1
+            local last=math.min(#an.rows, math.floor((bottom-pl.y0)/k)+1)
+            for i=first,last do
+                local r=an.rows[i]
+                local y0,y1=pl.y0+(i-1)*k, math.min(pl.y1,pl.y0+i*k)
+                if an.blank[i] then
+                    if block then black = not r.white end
+                else
+                    if not block or y0-block.y1 > min_gap*pl.scale then
+                        block={y0=y0,y1=y1}; blocks[#blocks+1]=block
+                    end
+                    block.y1=y1
+                    for _,c in ipairs{"w","b"} do
+                        local l,rr=r[c.."l"],r[c.."r"]
+                        if l then
+                            block[c.."l"]=math.min(block[c.."l"] or l*k, l*k)
+                            block[c.."r"]=math.max(block[c.."r"] or 0, (rr+1)*k)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if #blocks ~= 1 then return nil, #blocks.." panels on screen" end
+    block=blocks[1]
+    if block.y1 >= bottom or black == nil then return nil, "panel continues below" end
+    local c=black and "b" or "w"
+    if not block[c.."l"] then return nil, "nothing to crop" end
+    local pad=Screen:scaleBySize(self.top_padding_px)
+    local x0=math.max(0,block[c.."l"]-pad)
+    local x1=math.min(sw,block[c.."r"]+pad)
+    local height=math.min(bottom,block.y1+pad)-top
+    local zoom=math.min(sw/(x1-x0), sh/height, 1+self.crop_max_zoom)
+    if zoom < 1+self.crop_min_zoom then return nil, "no useful space" end
+    return {zoom=zoom, x0=x0, x1=x1, bottom=top+height, black=black}
+end
+
 function SmartScroll:paintViewport(bb)
     if not self.layout then self:buildLayout() end
     local full_sw,sh=Screen:getWidth(),Screen:getHeight()
@@ -620,7 +695,14 @@ function SmartScroll:paintViewport(bb)
     local f=(self.fit_end and self.fit_scale) or 1.0
     local top=self.current_y
     local bottom=self.fit_end or (self.current_y+sh)
-    local viewport_color=self:viewportBackgroundColor(top,bottom,f)
+    local crop=self:findCrop()
+    if crop then f=crop.zoom; bottom=crop.bottom end
+    local viewport_color
+    if crop then
+        viewport_color=crop.black and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
+    else
+        viewport_color=self:viewportBackgroundColor(top,bottom,f)
+    end
     -- Paint first, then draw the webtoon over it: sidebar, Fit margins and any
     -- uncovered top/bottom area all inherit the same adaptive color.
     bb:paintRect(0,0,full_sw,sh,viewport_color)
@@ -641,13 +723,19 @@ function SmartScroll:paintViewport(bb)
                 local hh=math.max(1,math.floor((vis1-vis0)*f+0.5))
                 hh=math.min(hh,tile.bb.h-sy,sh-dy)
                 local ww=math.min(sw,tile.bb.w)
+                local srcx, inner_dx = 0, math.floor((sw-ww)/2)
+                if crop then
+                    -- Centre the kept columns; everything outside them is blank.
+                    ww=math.min(sw,math.floor((crop.x1-crop.x0)*f+0.5),tile.bb.w)
+                    srcx=math.max(0,math.min(tile.bb.w-ww,math.floor(crop.x0*f+0.5)))
+                    inner_dx=math.floor((sw-ww)/2)
+                end
                 if hh>0 and ww>0 then
-                    local inner_dx=math.floor((sw-ww)/2)
                     local dx=content_x+inner_dx
                     -- The full viewport has already been painted with the
                     -- adaptive edge color, so Fit/sidebar margins need no
                     -- separate fills here.
-                    bb:blitFrom(tile.bb,dx,dy,0,sy,ww,hh)
+                    bb:blitFrom(tile.bb,dx,dy,srcx,sy,ww,hh)
                     dy=dy+hh
                 end
             end
@@ -671,7 +759,8 @@ end
 function SmartScroll:paintDebug(bb)
     local sw,sh=Screen:getWidth(),Screen:getHeight()
     local top=self.current_y
-    local f=(self.fit_end and self.fit_scale) or 1.0
+    local crop,why=self:findCrop()
+    local f=(crop and crop.zoom) or (self.fit_end and self.fit_scale) or 1.0
     local function toScreen(gy) return math.floor((gy-top)*f+0.5) end
 
     local gaps=self:globalSeparatorsInRange(top, top+sh/f)
@@ -709,8 +798,18 @@ function SmartScroll:paintDebug(bb)
     elseif not self.fit_to_height then
         fit_text="FIT: off in settings"
     end
+    local crop_text="CROP: no ("..tostring(why)..")"
+    if crop then
+        crop_text=string.format("CROP: YES, %.1f%% larger",(crop.zoom-1)*100)
+        local w=math.floor((crop.x1-crop.x0)*crop.zoom+0.5)
+        local x=math.floor((sw-w)/2)
+        local h=math.min(sh,toScreen(crop.bottom))
+        for _,r in ipairs{{x,0,w,2},{x,h-2,w,2},{x,0,2,h},{x+w-2,0,2,h}} do
+            bb:paintRect(r[1],r[2],r[3],r[4],Blitbuffer.COLOR_BLACK)
+        end
+    end
     local y=2
-    for _,t in ipairs{fit_text, "THIS SCREEN: "..self.arrival, next_text,
+    for _,t in ipairs{crop_text, fit_text, "THIS SCREEN: "..self.arrival, next_text,
                       "SEPARATORS ON SCREEN: "..#gaps} do
         y=y+debugLabel(bb,t,math.floor(sw*0.02)+40,y)
     end
@@ -785,85 +884,146 @@ function SmartScroll:onPageUpdate(page)
     end
 end
 
-function SmartScroll:showSettingsDialog(menu)
+function SmartScroll:showSettingsDialog(menu, group)
     local dlg
     local fit_reduction=math.floor((1-self.fit_min_scale)*1000+0.5)/10
-    dlg=MultiInputDialog:new{title=_("Smart Webtoon Scroll"),fields={
-        {
-            description=_("Search range (%)"),
-            text=tostring(math.floor(self.search_range*100+0.5)),input_type="number",hint=_("Recommended: 24"),
+    local definitions={
+        detection={
+            title=_("Detection"),
+            fields={
+                {key="search_range", description=_("Search range (%)"), value=math.floor(self.search_range*100+0.5), hint=_("Recommended: 40")},
+                {key="min_gap_px", description=_("Min separator (px)"), value=self.min_gap_px, hint=_("Recommended: 22")},
+                {key="white_threshold", description=_("White threshold"), value=self.white_threshold, hint=_("Recommended: 245")},
+            },
         },
-        {
-            description=_("Panel overlap (%)"),
-            text=tostring(math.floor(self.overlap_ratio*1000+0.5)/10),input_type="number",hint=_("Recommended: 3.5"),
+        navigation={
+            title=_("Navigation"),
+            fields={
+                {key="overlap_ratio", description=_("Panel overlap (%)"), value=math.floor(self.overlap_ratio*1000+0.5)/10, hint=_("Recommended: 3.5")},
+                {key="fit_reduction", description=_("Max Fit reduction (%)"), value=fit_reduction, hint=_("Recommended: 12")},
+            },
         },
-        {
-            description=_("Min separator (px)"),
-            text=tostring(self.min_gap_px),input_type="number",hint=_("Recommended: 22"),
+        layout={
+            title=_("Performance & layout"),
+            fields={
+                {key="preload_pages", description=_("Preload pages"), value=self.preload_pages, hint=_("Recommended: 2")},
+                {key="sidebar_ratio", description=_("Sidebar width (%)"), value=math.floor(self.sidebar_ratio*100+0.5), hint=_("Recommended: 10")},
+                {key="top_padding_px", description=_("Top margin (px)"), value=self.top_padding_px, hint=_("Recommended: 3")},
+            },
         },
-        {
-            description=_("White threshold"),
-            text=tostring(self.white_threshold),input_type="number",hint=_("Recommended: 245"),
-        },
-        {
-            description=_("Max Fit reduction (%)"),
-            text=tostring(fit_reduction),input_type="number",hint=_("Recommended: 12"),
-        },
-        {
-            description=_("Preload pages"),
-            text=tostring(self.preload_pages),input_type="number",hint=_("Recommended: 2"),
-        },
-        {
-            description=_("Sidebar width (%)"),
-            text=tostring(math.floor(self.sidebar_ratio*100+0.5)),input_type="number",hint=_("Recommended: 10"),
-        },
-        {
-            description=_("Top margin (px)"),
-            text=tostring(self.top_padding_px),input_type="number",hint=_("Recommended: 3"),
-        },
-    },buttons={{{text=_("Cancel"),callback=function() UIManager:close(dlg) end},{text=_("Save"),callback=function()
-        local f=dlg:getFields()
-        self.search_range=math.max(.05,math.min(.45,(tonumber(f[1]) or 24)/100))
-        self.overlap_ratio=math.max(0,math.min(.15,(tonumber(f[2]) or 3.5)/100))
-        self.min_gap_px=math.max(2,tonumber(f[3]) or 22)
-        self.white_threshold=math.max(0,math.min(255,tonumber(f[4]) or 245))
-        local reduction=math.max(0,math.min(80,tonumber(f[5]) or 12))
-        self.fit_min_scale=1-(reduction/100)
-        self.fit_to_height=reduction>0
-        self.preload_pages=math.max(0,math.min(10,math.floor(tonumber(f[6]) or 2)))
-        self.sidebar_ratio=math.max(0.01,math.min(0.20,(tonumber(f[7]) or 10)/100))
-        self.top_padding_px=math.max(0,math.min(40,math.floor(tonumber(f[8]) or 3)))
-        self.page_cache={}; self.render_cache={}; self:saveSettings(); self:buildLayout(); self:resetAtPage(self.ui.paging.current_page or 1); UIManager:close(dlg)
-        if menu then menu:updateItems() end
-        UIManager:setDirty(self.ui.view.dialog,"full")
-    end}}}}
-    -- MultiInputDialog itself does not crop/scroll overflowing fields. Wrap the
-    -- complete dialog in KOReader's native ScrollableContainer so every setting
-    -- remains reachable on short/wide screens. The container automatically
-    -- handles touch dragging and the scrollbar; input widgets keep their normal
-    -- focus/keyboard behaviour.
-    local available_h = math.floor(Screen:getHeight() * 0.92)
-    local available_w = math.min(Screen:getWidth(), dlg.dialog_frame:getSize().w)
-    if dlg.dialog_frame:getSize().h > available_h then
-        local scroller = ScrollableContainer:new{
-            dimen = Geom:new{ w = available_w, h = available_h },
-            dlg.dialog_frame,
-        }
-        dlg[1][1] = scroller
-        dlg.settings_scroller = scroller -- keep a strong reference for cleanup
+    }
+    local config=definitions[group] or definitions.detection
+    local fields={}
+    for _,item in ipairs(config.fields) do
+        fields[#fields+1]={description=item.description, text=tostring(item.value), input_type="number", hint=item.hint}
+    end
+    dlg=MultiInputDialog:new{title=_("Scroll settings").." – "..config.title, fields=fields,
+        buttons={{{text=_("Cancel"),callback=function() UIManager:close(dlg) end},{text=_("Save"),callback=function()
+            local f=dlg:getFields()
+            for i,item in ipairs(config.fields) do
+                local value=tonumber(f[i]) or item.value
+                if item.key=="search_range" then
+                    self.search_range=math.max(.05,math.min(.45,value/100))
+                elseif item.key=="min_gap_px" then
+                    self.min_gap_px=math.max(2,value)
+                elseif item.key=="white_threshold" then
+                    self.white_threshold=math.max(0,math.min(255,value))
+                elseif item.key=="overlap_ratio" then
+                    self.overlap_ratio=math.max(0,math.min(.15,value/100))
+                elseif item.key=="fit_reduction" then
+                    local reduction=math.max(0,math.min(80,value))
+                    self.fit_min_scale=1-(reduction/100)
+                    self.fit_to_height=reduction>0
+                elseif item.key=="preload_pages" then
+                    self.preload_pages=math.max(0,math.min(10,math.floor(value)))
+                elseif item.key=="sidebar_ratio" then
+                    self.sidebar_ratio=math.max(.01,math.min(.20,value/100))
+                elseif item.key=="top_padding_px" then
+                    self.top_padding_px=math.max(0,math.min(40,math.floor(value)))
+                end
+            end
+            self.page_cache={}; self.render_cache={}; self:saveSettings(); self:buildLayout(); self:resetAtPage(self.ui.paging.current_page or 1); UIManager:close(dlg)
+            if menu then menu:updateItems() end
+            UIManager:setDirty(self.ui.view.dialog,"full")
+        end}}}}
+    -- Keep a small scroll safeguard for short screens and large system fonts.
+    local available_h=math.floor(Screen:getHeight()*0.92)
+    local available_w=math.min(Screen:getWidth(),dlg.dialog_frame:getSize().w)
+    if dlg.dialog_frame:getSize().h>available_h then
+        local scroller=ScrollableContainer:new{dimen=Geom:new{w=available_w,h=available_h},dlg.dialog_frame}
+        dlg[1][1]=scroller
+        dlg.settings_scroller=scroller
     end
     UIManager:show(dlg); dlg:onShowKeyboard()
 end
 
+function SmartScroll:applyPreset(name)
+    local presets = {
+        palma = {
+            sidebar_enabled = false,
+            sidebar_ratio = 0.10,
+            search_range = 0.40,
+            fit_reduction = 15,
+            preload_pages = 2,
+            top_padding_px = 5,
+        },
+        libra_go7 = {
+            sidebar_enabled = true,
+            sidebar_ratio = 0.10,
+            search_range = 0.40,
+            fit_reduction = 30,
+            preload_pages = 2,
+            top_padding_px = 3,
+        },
+        clara_colour = {
+            sidebar_enabled = true,
+            sidebar_ratio = 0.10,
+            search_range = 0.40,
+            fit_reduction = 15,
+            preload_pages = 1,
+            top_padding_px = 3,
+        },
+    }
+    local preset = presets[name]
+    if not preset then return end
+
+    self.sidebar_enabled = preset.sidebar_enabled
+    self.sidebar_ratio = preset.sidebar_ratio
+    self.search_range = preset.search_range
+    self.fit_min_scale = 1 - preset.fit_reduction / 100
+    self.fit_to_height = preset.fit_reduction > 0
+    self.preload_pages = preset.preload_pages
+    self.top_padding_px = preset.top_padding_px
+
+    self.page_cache = {}
+    self.render_cache = {}
+    self.render_cache_order = {}
+    self:saveSettings()
+    self:buildLayout()
+    self:resetAtPage(self.ui.paging.current_page or 1)
+    UIManager:setDirty(self.ui.view.dialog, "full")
+    UIManager:show(InfoMessage:new{text=_("Preset applied: ") .. name})
+end
+
 function SmartScroll:addToMainMenu(menu_items)
     menu_items.SmartWebtoonScroll={text=_("Smart Webtoon Scroll"),sorting_hint="typeset",sub_item_table={
+        {text=_("Preset"),sub_item_table={
+            {text=_("BOOX Palma 2 Pro"),callback=function() self:applyPreset("palma") end},
+            {text=_("Kobo Libra Colour / BOOX Go 7"),callback=function() self:applyPreset("libra_go7") end},
+            {text=_("Kobo Clara Colour"),callback=function() self:applyPreset("clara_colour") end},
+        }},
         {text=_("Enable continuous strip"),checked_func=function() return self.is_enabled end,callback=function() self:onSmartWebtoonToggle() end},
         {text=_("Fit slightly oversized content to height"),checked_func=function() return self.fit_to_height end,callback=function() self.fit_to_height=not self.fit_to_height; self:saveSettings(); self:updateFitToHeight(); UIManager:setDirty(self.ui.view.dialog,"full") end},
+        {text=_("Crop empty sides of single panels"),checked_func=function() return self.crop_sides end,callback=function() self.crop_sides=not self.crop_sides; self:saveSettings(); UIManager:setDirty(self.ui.view.dialog,"full") end},
         {text=_("Visual debug"),checked_func=function() return self.debug_overlay end,callback=function() self.debug_overlay=not self.debug_overlay; self:saveSettings(); UIManager:setDirty(self.ui.view.dialog,"full") end},
         {text=_("Sidebar"),checked_func=function() return self.sidebar_enabled end,callback=function() self.sidebar_enabled=not self.sidebar_enabled; self:saveSettings(); self:resetAtPage(self.ui.paging.current_page or 1) end},
         {text=_("Next smart screen"),callback=function() self:nextScreen() end},
         {text=_("Previous smart screen"),callback=function() self:prevScreen() end},
-        {text=_("Scroll settings"),callback=function(m) self:showSettingsDialog(m) end},
+        {text=_("Scroll settings"),sub_item_table={
+            {text=_("Detection"),callback=function(m) self:showSettingsDialog(m,"detection") end},
+            {text=_("Navigation"),callback=function(m) self:showSettingsDialog(m,"navigation") end},
+            {text=_("Performance & layout"),callback=function(m) self:showSettingsDialog(m,"layout") end},
+        }},
         {text=_("Reset at current CBZ image"),callback=function() self:resetAtPage(self.ui.paging.current_page or 1) end},
         {text=_("About"),keep_menu_open=true,callback=function() UIManager:show(InfoMessage:new{text=_("Smart Webtoon Scroll treats the whole CBZ/CBR as one continuous vertical strip. Page turns use a flexible range to land just after nearby white or black separator bands. It does not try to recognize panels. If content or a physical image is only slightly taller than the screen, Fit-to-Height can shrink it up to the user-defined maximum reduction so it is shown completely; every forward destination that already lands inside a white/black separator skips only that contiguous blank area and starts at the first real content. If no safe separator exists, it splits the long panel with a small overlap.")}) end},
     }}
