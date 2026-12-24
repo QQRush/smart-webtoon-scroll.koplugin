@@ -1,4 +1,4 @@
--- Smart Webtoon Scroll 0.3 - Previous Chapter Last Smart Screen + Direct EOF + Symmetric Sidebar
+-- Smart Webtoon Scroll 0.3.1 - Top-cut fix, exact Previous, Visual debug
 -- Based on the integration/rendering ideas of Webtoon Helper 2.2.4.
 -- Instead of detecting panels, every CBZ/CBR page is treated as part of one
 -- continuous vertical strip. A page turn moves roughly one screen, then looks
@@ -9,11 +9,13 @@ local DataStorage = require("datastorage")
 local Dispatcher = require("dispatcher")
 local InfoMessage = require("ui/widget/infomessage")
 local Event = require("ui/event")
+local Font = require("ui/font")
 local LuaSettings = require("luasettings")
 local MultiInputDialog = require("ui/widget/multiinputdialog")
 local Geom = require("ui/geometry")
 local ScrollableContainer = require("ui/widget/container/scrollablecontainer")
 local Screen = require("device").screen
+local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local _ = require("gettext")
@@ -41,7 +43,7 @@ local SmartScroll = WidgetContainer:extend{
     -- A row is blank only if at most this share of its pixels differs from the
     -- background. Thin balloon tips and hair must count as artwork.
     max_outlier_ratio = 0.002,
-    top_padding_px = 8,        -- blank space kept above the first artwork
+    top_padding_px = 3,        -- blank space kept above the first artwork
 
     -- Navigation.
     search_range = 0.24,      -- +/- 24% of screen around nominal next boundary
@@ -58,6 +60,9 @@ local SmartScroll = WidgetContainer:extend{
     current_y = nil,
     overlay = nil,
     navigating = false,
+    history = {},              -- screens left with Next, restored by Previous
+    arrival = "start",         -- how the current screen was reached (debug)
+    debug_overlay = false,
 
     -- Webtoon Helper-style fit-to-height, deliberately limited:
     -- if the next separator is only a little below the screen, shrink the
@@ -90,6 +95,8 @@ function SmartScroll:readSettings()
     self.fit_min_scale = n("fit_min_scale",0.88)
     self.preload_pages = math.max(0, math.min(10, math.floor(n("preload_pages",2))))
     self.sidebar_enabled = self.settings:readSetting("sidebar_enabled") == true
+    self.top_padding_px = math.max(0, math.min(40, n("top_padding_px",3)))
+    self.debug_overlay = self.settings:readSetting("debug_overlay") == true
     self.sidebar_ratio = math.max(0.01, math.min(0.20, n("sidebar_ratio",0.10)))
 end
 
@@ -97,7 +104,7 @@ function SmartScroll:saveSettings()
     for _,k in ipairs{
         "is_enabled","white_threshold","white_ratio","black_threshold","black_ratio",
         "min_gap_px","adaptive_gap_ratio","search_range","overlap_ratio","fit_to_height","fit_min_scale","preload_pages",
-        "sidebar_enabled","sidebar_ratio"
+        "sidebar_enabled","sidebar_ratio","debug_overlay","top_padding_px"
     } do self.settings:saveSetting(k,self[k]) end
     self.settings:flush()
 end
@@ -403,13 +410,30 @@ function SmartScroll:nextScreen()
         return false
     end
 
-    local ny
+    local plan=self:planNext()
+    if plan.fit_resume then
+        self.suppress_next_fit_update=true
+        self.suppress_fit_gap=plan.fit_gap
+    end
+
+    local old=self:snapshot()
+    self.arrival=plan.kind
+    self:setY(plan.y)
+    if self.current_y ~= old.y then
+        self.history[#self.history+1]=old
+        if #self.history > 200 then table.remove(self.history,1) end
+    end
+    return true
+end
+
+-- Where would Next go from here? Changes nothing.
+function SmartScroll:planNext()
+    local sh=Screen:getHeight()
     if self.fit_end and self.fit_end > self.current_y then
         -- Preserve the fit that rendered the current screen. Resume after the
         -- separator that ended it, then suppress exactly one destination fit
         -- recalculation so the following panel starts cleanly at the top.
-        local resume=self.fit_resume_y or self.fit_end
-        ny=self:skipBlankAt(resume)
+        local ny=self:skipBlankAt(self.fit_resume_y or self.fit_end)
 
         local near=self:globalSeparatorsInRange(self.fit_end-sh*0.03,ny+sh*0.03)
         local best=nil
@@ -422,21 +446,29 @@ function SmartScroll:nextScreen()
                 if not best or math.abs(g.finish-ny) < math.abs(best.finish-ny) then best=g end
             end
         end
-        self.suppress_next_fit_update=true
-        self.suppress_fit_gap=best
-    else
-        local target=self.current_y+sh
-        local snap=self:findBestSnap(target,1)
-        if snap then
-            ny=snap.pos
-        else
-            ny=self.current_y + sh*(1-self.overlap_ratio)
-        end
-        ny=self:skipBlankAt(ny)
+        return {y=ny, kind="after fit", fit_resume=true, fit_gap=best}
     end
+    local snap=self:findBestSnap(self.current_y+sh,1)
+    local ny=snap and snap.pos or (self.current_y + sh*(1-self.overlap_ratio))
+    return {y=self:skipBlankAt(ny), kind=snap and "separator" or "forced cut", snap=snap}
+end
 
-    self:setY(ny)
-    return true
+function SmartScroll:snapshot()
+    return {y=self.current_y, fit_end=self.fit_end, fit_scale=self.fit_scale,
+        fit_at_page_end=self.fit_at_page_end, fit_resume_y=self.fit_resume_y,
+        fit_boundary_lock=self.fit_boundary_lock, arrival=self.arrival}
+end
+
+-- Put a previous screen back exactly as it was, fit included.
+function SmartScroll:restore(st)
+    self.current_y=st.y
+    self.fit_end, self.fit_scale = st.fit_end, st.fit_scale
+    self.fit_at_page_end, self.fit_resume_y = st.fit_at_page_end, st.fit_resume_y
+    self.fit_boundary_lock, self.arrival = st.fit_boundary_lock, st.arrival
+    self.suppress_next_fit_update, self.suppress_fit_gap = nil, nil
+    self:syncUnderlyingPage()
+    UIManager:setDirty(self.ui.view.dialog,"full")
+    self:schedulePreload()
 end
 
 function SmartScroll:openPreviousAtEnd()
@@ -461,6 +493,8 @@ function SmartScroll:openPreviousAtEnd()
 end
 
 function SmartScroll:prevScreen()
+    local st=table.remove(self.history)
+    if st then self:restore(st); return true end
     if not self.current_y or self.current_y <= 0 then
         self:setY(0)
         return self:openPreviousAtEnd()
@@ -469,6 +503,7 @@ function SmartScroll:prevScreen()
     local target=self.current_y-sh
     local snap=self:findBestSnap(target,-1)
     local ny=snap and self:padTop(snap.pos) or (self.current_y-sh*(1-self.overlap_ratio))
+    self.arrival=snap and "back: separator" or "back: forced cut"
     self:setY(ny); return true
 end
 
@@ -619,6 +654,66 @@ function SmartScroll:paintViewport(bb)
         end
         if dy>=sh then break end
     end
+    if self.debug_overlay then self:paintDebug(bb) end
+end
+
+local function debugLabel(bb, text, x, y)
+    local w=TextWidget:new{text=text, face=Font:getFace("cfont",14)}
+    local size=w:getSize()
+    bb:paintRect(x,y,size.w+8,size.h+4,Blitbuffer.COLOR_BLACK)
+    bb:paintRect(x+1,y+1,size.w+6,size.h+2,Blitbuffer.COLOR_WHITE)
+    w:paintTo(bb,x+4,y+2)
+    w:free()
+    return size.h+4
+end
+
+-- Dashed lines: separators found. Thick line: where Next will go.
+function SmartScroll:paintDebug(bb)
+    local sw,sh=Screen:getWidth(),Screen:getHeight()
+    local top=self.current_y
+    local f=(self.fit_end and self.fit_scale) or 1.0
+    local function toScreen(gy) return math.floor((gy-top)*f+0.5) end
+
+    local gaps=self:globalSeparatorsInRange(top, top+sh/f)
+    for i,g in ipairs(gaps) do
+        local y=toScreen(g.pos)
+        if y >= 0 and y < sh-2 then
+            for x=0,sw-1,16 do
+                bb:paintRect(x,y,8,2,Blitbuffer.COLOR_BLACK)
+                bb:paintRect(x+8,y,8,2,Blitbuffer.COLOR_WHITE)
+            end
+            debugLabel(bb,"S"..i,2,math.min(sh-24,y+5))
+        end
+    end
+
+    local maxy=math.max(0,self.layout.total_h-sh)
+    local at_end=top >= maxy-1 and not (self.fit_end and self.fit_end > top)
+    local next_text="NEXT: end of chapter"
+    if not at_end then
+        local plan=self:planNext()
+        local ny=math.max(0,math.min(maxy,math.floor(plan.y+0.5)))
+        local y=toScreen(ny)
+        local where="on screen"
+        if y >= sh then where="below screen" end
+        local line=math.max(0,math.min(sh-6,y))
+        bb:paintRect(0,line,sw,6,Blitbuffer.COLOR_WHITE)
+        bb:paintRect(0,line+1,sw,4,Blitbuffer.COLOR_BLACK)
+        local label=y >= sh and "JUMP IS BELOW SCREEN" or "JUMP HERE"
+        debugLabel(bb,label.." ("..plan.kind..")",math.floor(sw*0.45),math.max(0,line-26))
+        next_text=string.format("NEXT: %s, +%d px, %s",plan.kind,ny-top,where)
+    end
+
+    local fit_text="FIT: no"
+    if self.fit_end then
+        fit_text=string.format("FIT: YES, %.1f%% smaller",(1-self.fit_scale)*100)
+    elseif not self.fit_to_height then
+        fit_text="FIT: off in settings"
+    end
+    local y=2
+    for _,t in ipairs{fit_text, "THIS SCREEN: "..self.arrival, next_text,
+                      "SEPARATORS ON SCREEN: "..#gaps} do
+        y=y+debugLabel(bb,t,math.floor(sw*0.02)+40,y)
+    end
 end
 
 function SmartScroll:resetAtPage(page)
@@ -626,6 +721,8 @@ function SmartScroll:resetAtPage(page)
     self.page_cache={}
     self.render_cache={}
     self.render_cache_order={}
+    self.history={}
+    self.arrival="start"
     local pl=self:getPageLayout(page)
     self.current_y=pl and pl.y0 or 0
     -- If the physical image itself starts inside a separator, start at content.
@@ -671,6 +768,8 @@ function SmartScroll:onReaderReady()
             self.render_cache={}
             self.render_cache_order={}
             local maxy=math.max(0,self.layout.total_h-Screen:getHeight())
+            self.history={}
+            self.arrival="end of previous chapter"
             self:setY(maxy)
         else
             self:resetAtPage(self.ui.paging.current_page or 1)
@@ -718,6 +817,10 @@ function SmartScroll:showSettingsDialog(menu)
             description=_("Sidebar width (%)"),
             text=tostring(math.floor(self.sidebar_ratio*100+0.5)),input_type="number",hint=_("Recommended: 10"),
         },
+        {
+            description=_("Top margin (px)"),
+            text=tostring(self.top_padding_px),input_type="number",hint=_("Recommended: 3"),
+        },
     },buttons={{{text=_("Cancel"),callback=function() UIManager:close(dlg) end},{text=_("Save"),callback=function()
         local f=dlg:getFields()
         self.search_range=math.max(.05,math.min(.45,(tonumber(f[1]) or 24)/100))
@@ -729,6 +832,7 @@ function SmartScroll:showSettingsDialog(menu)
         self.fit_to_height=reduction>0
         self.preload_pages=math.max(0,math.min(10,math.floor(tonumber(f[6]) or 2)))
         self.sidebar_ratio=math.max(0.01,math.min(0.20,(tonumber(f[7]) or 10)/100))
+        self.top_padding_px=math.max(0,math.min(40,math.floor(tonumber(f[8]) or 3)))
         self.page_cache={}; self.render_cache={}; self:saveSettings(); self:buildLayout(); self:resetAtPage(self.ui.paging.current_page or 1); UIManager:close(dlg)
         if menu then menu:updateItems() end
         UIManager:setDirty(self.ui.view.dialog,"full")
@@ -755,6 +859,7 @@ function SmartScroll:addToMainMenu(menu_items)
     menu_items.SmartWebtoonScroll={text=_("Smart Webtoon Scroll"),sorting_hint="typeset",sub_item_table={
         {text=_("Enable continuous strip"),checked_func=function() return self.is_enabled end,callback=function() self:onSmartWebtoonToggle() end},
         {text=_("Fit slightly oversized content to height"),checked_func=function() return self.fit_to_height end,callback=function() self.fit_to_height=not self.fit_to_height; self:saveSettings(); self:updateFitToHeight(); UIManager:setDirty(self.ui.view.dialog,"full") end},
+        {text=_("Visual debug"),checked_func=function() return self.debug_overlay end,callback=function() self.debug_overlay=not self.debug_overlay; self:saveSettings(); UIManager:setDirty(self.ui.view.dialog,"full") end},
         {text=_("Sidebar"),checked_func=function() return self.sidebar_enabled end,callback=function() self.sidebar_enabled=not self.sidebar_enabled; self:saveSettings(); self:resetAtPage(self.ui.paging.current_page or 1) end},
         {text=_("Next smart screen"),callback=function() self:nextScreen() end},
         {text=_("Previous smart screen"),callback=function() self:prevScreen() end},
@@ -765,7 +870,7 @@ function SmartScroll:addToMainMenu(menu_items)
 end
 
 function SmartScroll:onCloseDocument()
-    self:unhookPageTurns(); self.current_y=nil; self.page_cache={}; self.render_cache={}; self.layout=nil
+    self:unhookPageTurns(); self.current_y=nil; self.history={}; self.page_cache={}; self.render_cache={}; self.layout=nil
     if self.ui and self.ui.view and self.ui.view.view_modules then self.ui.view.view_modules.smart_webtoon_scroll=nil end
 end
 
