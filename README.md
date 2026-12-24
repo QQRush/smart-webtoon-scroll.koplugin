@@ -16,7 +16,7 @@ See how Smart Webtoon Scroll keeps panels and dialogue together while navigating
 
 ## Current version
 
-**0.3.1 — Top-cut fix and Visual debug**
+**0.3.2 — Single panel side crop**
 
 This is the current recommended stable build.
 
@@ -73,6 +73,7 @@ koreader/
 - Scroll settings
 - Reset at current CBZ image
 - Visual debug
+- Crop empty sides of single panels
 
 ## Settings
 
@@ -88,6 +89,11 @@ The compact settings window includes controls for:
 | Preload pages | Number of upcoming pages prepared in advance |
 | Sidebar width (%) | Total symmetric side space, adjustable from 1–20% |
 | Top margin (px) | Blank space kept above artwork after a jump |
+
+## What's new in v0.3.2
+
+- When a single whole panel is on screen, its empty sides are cropped to enlarge it (up to 18%, on by default).
+- Visual debug shows the crop box, or why no crop was applied.
 
 ## What's new in v0.3.1
 
@@ -106,4 +112,4 @@ Smart Webtoon Scroll grew from experiments with continuous webtoon reading in KO
 
 ## Status
 
-`0.3.1` is the current recommended stable build.
+`0.3.2` is the current recommended stable build.
