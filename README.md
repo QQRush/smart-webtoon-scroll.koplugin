@@ -6,6 +6,8 @@
 
 A lightweight KOReader plugin for reading **vertical webtoons in CBZ/CBR archives**, especially on e-ink devices.
 
+[![Buy Me a Coffee](https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=%E2%98%95&slug=qqrush&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000)](https://buymeacoffee.com/qqrush)
+
 Smart Webtoon Scroll treats the images in an archive as one continuous vertical strip. Instead of advancing by a rigid screen-sized step, it searches near the next screen boundary for white or black separator bands and tries to start the next screen just after a clean boundary. The aim is to reduce awkward cuts through artwork and dialogue while keeping image analysis lightweight.
 
 ## 🎬 See it in action
@@ -139,6 +141,12 @@ The overlay is intended for diagnosis; turn it off during normal reading.
 - Results depend on each webtoon's artwork, separator style, image dimensions, and background texture. Noisy or speckled backgrounds may produce fewer detected separators.
 - Some panels will still be split when no suitable separator exists within the search range.
 - The plugin is designed to keep processing lightweight for KOReader and e-ink devices.
+
+## Support the project
+
+If you enjoy using Smart Webtoon Scroll, consider [buying me a coffee](https://buymeacoffee.com/qqrush). Your support helps fund development, testing, bug fixes, and future improvements. Every contribution is appreciated — thank you! ❤️
+
+[![Buy Me a Coffee](https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=%E2%98%95&slug=qqrush&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000)](https://buymeacoffee.com/qqrush)
 
 ## Credits
 
